@@ -1,0 +1,141 @@
+-- 1. Collecting metrics by account
+WITH account_metrics AS (
+ SELECT
+   DATE(s.date) AS date,
+   sp.country,
+   a.send_interval,
+   a.is_verified,
+   a.is_unsubscribed,
+   COUNT(DISTINCT a.id) AS account_cnt
+ FROM DA.account a
+ JOIN DA.account_session acs ON a.id = acs.account_id
+ JOIN DA.session s ON acs.ga_session_id = s.ga_session_id
+ JOIN DA.session_params sp ON s.ga_session_id = sp.ga_session_id
+ GROUP BY 1, 2, 3, 4, 5
+),
+
+
+-- 2. Collecting metrics by sheet
+email_metrics AS (
+ SELECT
+   DATE_ADD(DATE(s.date), INTERVAL es.sent_date DAY) AS date,
+   sp.country,
+   a.send_interval,
+   a.is_verified,
+   a.is_unsubscribed,
+   COUNT(DISTINCT es.id_message) AS sent_msg,
+   COUNT(DISTINCT eo.id_message) AS open_msg,
+   COUNT(DISTINCT ev.id_message) AS visit_msg
+ FROM DA.email_sent es
+ JOIN DA.account a ON es.id_account = a.id
+ LEFT JOIN DA.email_open eo ON es.id_message = eo.id_message
+ LEFT JOIN DA.email_visit ev ON es.id_message = ev.id_message
+ JOIN DA.account_session acs ON a.id = acs.account_id
+ JOIN DA.session s ON acs.ga_session_id = s.ga_session_id
+ JOIN DA.session_params sp ON s.ga_session_id = sp.ga_session_id
+ GROUP BY 1, 2, 3, 4, 5
+),
+
+
+-- 3. We merge accounts and emails
+union_metrics AS (
+ SELECT
+   date,
+   country,
+   send_interval,
+   is_verified,
+   is_unsubscribed,
+   account_cnt,
+   0 AS sent_msg,
+   0 AS open_msg,
+   0 AS visit_msg
+ FROM account_metrics
+
+
+ UNION ALL
+
+
+ SELECT
+   date,
+   country,
+   send_interval,
+   is_verified,
+   is_unsubscribed,
+   0 AS account_cnt,
+   sent_msg,
+   open_msg,
+   visit_msg
+ FROM email_metrics
+),
+
+
+-- 4. Aggregate metrics after UNION
+aggregated_metrics AS (
+ SELECT
+   date,
+   country,
+   send_interval,
+   is_verified,
+   is_unsubscribed,
+   SUM(account_cnt) AS account_cnt,
+   SUM(sent_msg) AS sent_msg,
+   SUM(open_msg) AS open_msg,
+   SUM(visit_msg) AS visit_msg
+ FROM union_metrics
+ GROUP BY 1, 2, 3, 4, 5
+),
+
+
+-- 5. We calculate total metrics by country
+country_totals AS (
+ SELECT
+   country,
+   SUM(account_cnt) AS total_country_account_cnt,
+   SUM(sent_msg) AS total_country_sent_cnt,
+
+
+ -- Віконна функція: сума по всіх країнах (для розрахунку частки)
+    SUM(SUM(account_cnt)) OVER () AS global_account_total,
+    SUM(SUM(sent_msg)) OVER () AS global_sent_total,
+    
+    -- Частка кожної країни
+    SUM(account_cnt) * 1.0 / SUM(SUM(account_cnt)) OVER () AS share_of_accounts,
+    SUM(sent_msg) * 1.0 / SUM(SUM(sent_msg)) OVER () AS share_of_sent
+
+
+ FROM aggregated_metrics
+ GROUP BY country
+),
+
+
+-- 6. Country rankings
+rank_metrics AS (
+ SELECT
+   country,
+   total_country_account_cnt,
+   total_country_sent_cnt,
+   DENSE_RANK() OVER (ORDER BY total_country_account_cnt DESC) AS rank_total_country_account_cnt,
+   DENSE_RANK() OVER (ORDER BY total_country_sent_cnt DESC) AS rank_total_country_sent_cnt
+ FROM country_totals
+)
+
+
+-- 7. Final SELECT
+SELECT
+ am.date,
+ am.country,
+ am.send_interval,
+ am.is_verified,
+ am.is_unsubscribed,
+ am.account_cnt,
+ am.sent_msg,
+ am.open_msg,
+ am.visit_msg,
+ rm.total_country_account_cnt,
+ rm.total_country_sent_cnt,
+ rm.rank_total_country_account_cnt,
+ rm.rank_total_country_sent_cnt
+FROM aggregated_metrics am
+JOIN rank_metrics rm ON am.country = rm.country
+WHERE rm.rank_total_country_account_cnt <= 10
+  OR rm.rank_total_country_sent_cnt <= 10;
